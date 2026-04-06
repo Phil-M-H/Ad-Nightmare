@@ -1,16 +1,7 @@
-"""
-Gaze Detector — works with MediaPipe 0.10+ (new Tasks API)
-============================================================
-Install:
-    pip install mediapipe opencv-python numpy
-
-The script auto-downloads the required .task model file (~30 MB) on first run.
-Press Q in the window to quit.
-"""
-
 import sys
 import urllib.request
 from pathlib import Path
+from collections import deque
 
 import cv2
 import mediapipe as mp
@@ -18,32 +9,28 @@ import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
-# ── Model download ─────────────────────────────────────────────────────────────
-MODEL_URL  = ("https://storage.googleapis.com/mediapipe-models/"
-              "face_landmarker/face_landmarker/float16/1/face_landmarker.task")
 MODEL_PATH = Path("face_landmarker.task")
 
 def download_model():
     if MODEL_PATH.exists():
         return
-    print("Downloading face_landmarker.task model (~30 MB) …", flush=True)
-    def _progress(count, block, total):
-        pct = min(count * block / total * 100, 100)
-        print(f"\r  {pct:.0f}%", end="", flush=True)
-    urllib.request.urlretrieve(MODEL_URL, MODEL_PATH, reporthook=_progress)
-    print("\r  Done.      ")
+    print("downloading face_landmarker.task", flush=True)
+    urllib.request.urlretrieve(("https://storage.googleapis.com/mediapipe-models/"
+                                "face_landmarker/face_landmarker/float16/1/face_landmarker.task")
+                               , MODEL_PATH)
+    print("model downloaded")
 
-# ── Landmark indices ──────────────────────────────────────────────────────────
-LEFT_IRIS   = [474, 475, 476, 477]
-RIGHT_IRIS  = [469, 470, 471, 472]
+# ── Landmark indices ───────────────────────────────────────────────────────────
+RIGHT_IRIS_CENTER = 468
+LEFT_IRIS_CENTER  = 473
 
-LEFT_EYE_INNER  = 133
-LEFT_EYE_OUTER  = 33
-RIGHT_EYE_INNER = 362
-RIGHT_EYE_OUTER = 263
+RIGHT_EYE_INNER  = 362;  RIGHT_EYE_OUTER  = 263
+LEFT_EYE_INNER   = 133;  LEFT_EYE_OUTER   = 33
+RIGHT_EYE_TOP    = 386;  RIGHT_EYE_BOTTOM = 374
+LEFT_EYE_TOP     = 159;  LEFT_EYE_BOTTOM  = 145
 
-POSE_LM_IDS = [1, 152, 33, 263, 61, 291]
-POSE_3D_REF = np.array([
+POSE_IDS = [1, 152, 33, 263, 61, 291]
+POSE_3D  = np.array([
     [  0.0,    0.0,    0.0],
     [  0.0, -330.0,  -65.0],
     [-225.0,  170.0, -135.0],
@@ -52,70 +39,150 @@ POSE_3D_REF = np.array([
     [ 150.0, -150.0, -125.0],
 ], dtype=np.float64)
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
-def lm_xy(lm_list, idx, w, h):
-    lm = lm_list[idx]
-    return np.array([lm.x * w, lm.y * h])
+# ── Geometry helpers ──────────────────────────────────────────────────────────
+def pt(lm, idx, w, h):
+    return np.array([lm[idx].x * w, lm[idx].y * h], dtype=np.float64)
 
-def iris_h_offset(lm_list, iris_ids, inner_id, outer_id, w, h):
-    iris_center = np.mean([lm_xy(lm_list, i, w, h) for i in iris_ids], axis=0)
-    inner = lm_xy(lm_list, inner_id, w, h)
-    outer = lm_xy(lm_list, outer_id, w, h)
-    span  = np.linalg.norm(outer - inner)
-    if span < 1e-6:
-        return 0.0
-    axis = (outer - inner) / span
-    pos  = np.dot(iris_center - inner, axis) / span
-    return (pos - 0.5) * 2.0
+def iris_offset(lm, iris_id, inner_id, outer_id, top_id, bot_id, w, h):
+    # normalized (horiz, vert) iris position within eye socket
+    iris  = pt(lm, iris_id,  w, h)
+    inner = pt(lm, inner_id, w, h)
+    outer = pt(lm, outer_id, w, h)
+    top   = pt(lm, top_id,   w, h)
+    bot   = pt(lm, bot_id,   w, h)
+    cx = (inner + outer) / 2
+    cy = (top   + bot  ) / 2
+    hw = np.linalg.norm(outer - inner) / 2 + 1e-6
+    hh = np.linalg.norm(bot   - top  ) / 2 + 1e-6
+    return (iris[0] - cx[0]) / hw, (iris[1] - cy[1]) / hh
 
-def head_pose(lm_list, w, h):
-    img_pts = np.array(
-        [[lm_list[i].x * w, lm_list[i].y * h] for i in POSE_LM_IDS],
-        dtype=np.float64)
-    focal   = float(w)
-    cam_mat = np.array([[focal, 0, w / 2],
-                        [0, focal, h / 2],
-                        [0,     0,     1]], dtype=np.float64)
-    ok, rvec, _ = cv2.solvePnP(POSE_3D_REF, img_pts, cam_mat,
-                               np.zeros((4, 1)), flags=cv2.SOLVEPNP_ITERATIVE)
+def head_pose(lm, w, h):
+    pts2d = np.array([[lm[i].x*w, lm[i].y*h] for i in POSE_IDS], dtype=np.float64)
+    cam   = np.array([[w, 0, w/2],[0, w, h/2],[0, 0, 1]], dtype=np.float64)
+    ok, rvec, _ = cv2.solvePnP(POSE_3D, pts2d, cam, np.zeros((4,1)),
+                               flags=cv2.SOLVEPNP_ITERATIVE)
     if not ok:
         return 0.0, 0.0
     rmat, _ = cv2.Rodrigues(rvec)
     angles, *_ = cv2.RQDecomp3x3(rmat)
-    return angles[0], angles[1]
+    return float(angles[0]), float(angles[1])
 
-def classify(pitch, yaw, iris_h, iris_v,
-             yaw_t=15, pitch_t=15, ih_t=0.35, iv_t=0.25):
+EYE_WEIGHT = 1.8   # how heavily iris position feeds into gaze estimate
+
+GAZE_H_THRESH = 13.0
+GAZE_V_THRESH = 13.0
+
+def combined_gaze(pitch, yaw, ih, iv, baseline):
+    bp, by, bih, biv = baseline
+
+    d_yaw = yaw   - by
+    d_pitch = pitch - bp
+    d_ih = ih - bih
+    d_iv = iv - biv
+    gaze_h = d_yaw - EYE_WEIGHT * d_ih * 15
+    gaze_v = d_pitch - EYE_WEIGHT * d_iv * 15
+
+    return gaze_h, gaze_v, d_yaw, d_pitch, d_ih, d_iv
+
+def classify(gaze_h, gaze_v, d_yaw, d_pitch, d_ih, d_iv):
     reasons = []
-    if abs(yaw)    > yaw_t:   reasons.append(f"head {'right' if yaw > 0 else 'left'} {yaw:.0f}°")
-    if abs(pitch)  > pitch_t: reasons.append(f"head {'up' if pitch > 0 else 'down'} {pitch:.0f}°")
-    if abs(iris_h) > ih_t:    reasons.append(f"eyes {'right' if iris_h > 0 else 'left'} {iris_h:.2f}")
-    if abs(iris_v) > iv_t:    reasons.append(f"eyes {'down' if iris_v > 0 else 'up'} {iris_v:.2f}")
+    if abs(gaze_h) > GAZE_H_THRESH:
+        reasons.append(f"gaze {'right' if gaze_h>0 else 'left'} ({gaze_h:+.0f})")
+    if abs(gaze_v) > GAZE_V_THRESH:
+        reasons.append(f"gaze {'down' if gaze_v>0 else 'up'} ({gaze_v:+.0f})")
     on = len(reasons) == 0
-    return on, ("Looking at screen" if on else "Distracted – " + ", ".join(reasons))
+    return on, ("Looking at screen" if on else "Distracted - " + ", ".join(reasons))
 
-def draw_overlay(frame, on, reason, pitch, yaw, ih, iv):
-    h, w = frame.shape[:2]
-    color = (50, 200, 80) if on else (40, 70, 210)
-    cv2.rectangle(frame, (0, 0), (w, 52), color, -1)
+
+# calibration improvement ideas:
+# "start calibration" button, with paragraph explaining what do to during calibration, except the real calibration
+# happens during the fractions of seconds before the user clicks any button
+CALIB_FRAMES = 45
+
+class Calibrator:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.samples = deque(maxlen=CALIB_FRAMES)
+        self.baseline = None
+        self.done = False
+
+    def feed(self, pitch, yaw, ih, iv):
+        self.samples.append((pitch, yaw, ih, iv))
+        if len(self.samples) == CALIB_FRAMES:
+            self.baseline = np.array(self.samples).mean(axis=0)
+            self.done = True
+
+    @property
+    def progress(self):
+        return len(self.samples) / CALIB_FRAMES
+
+# ---------------------------------------Drawing ---------------------------------------------
+GREEN = (50, 200, 80)
+RED   = (40, 70, 220)
+WHITE = (255, 255, 255)
+GREY  = (150, 150, 150)
+
+def draw_gaze_meter(frame, gaze_h, gaze_v, cx, cy, radius=40):
+    #crosshair
+    cv2.circle(frame, (cx, cy), radius, (60, 60, 60), -1)
+    cv2.circle(frame, (cx, cy), radius, GREY, 1)
+    #threshold circle
+    tr = int(radius * GAZE_H_THRESH / 25)
+    cv2.circle(frame, (cx, cy), tr, (80, 80, 150), 1)
+    # gaze dot
+    dx = int(np.clip(gaze_h / 25 * radius, -radius, radius))
+    dy = int(np.clip(gaze_v / 25 * radius, -radius, radius))
+    dot_col = GREEN if (abs(gaze_h) < GAZE_H_THRESH and abs(gaze_v) < GAZE_V_THRESH) else RED
+    cv2.circle(frame, (cx + dx, cy + dy), 5, dot_col, -1)
+    cv2.line(frame, (cx - radius + 4, cy), (cx + radius - 4, cy), GREY, 1)
+    cv2.line(frame, (cx, cy - radius + 4), (cx, cy + radius - 4), GREY, 1)
+
+def draw_ui(frame, state, calib, gaze_h, gaze_v, d_yaw, d_pitch, d_ih, d_iv):
+    fh, fw = frame.shape[:2]
+
+    if not calib.done:
+        pct = int(calib.progress * fw)
+        cv2.rectangle(frame, (0, 0), (fw, 52), (30, 30, 30), -1)
+        cv2.rectangle(frame, (0, 0), (pct, 52), (160, 120, 20), -1)
+        cv2.putText(frame, f"Calibrating - look straight ahead  {int(calib.progress*100)}%",
+                    (12, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.62, WHITE, 2, cv2.LINE_AA)
+        return
+
+    on, reason = state
+    color = GREEN if on else RED
+    cv2.rectangle(frame, (0, 0), (fw, 52), color, -1)
     cv2.putText(frame, reason, (12, 36),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
-    for i, txt in enumerate([f"Yaw {yaw:+.1f}°", f"Pitch {pitch:+.1f}°",
-                             f"Iris H {ih:+.2f}", f"Iris V {iv:+.2f}"]):
-        cv2.putText(frame, txt, (10, h - 18 - i * 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 180, 180), 1, cv2.LINE_AA)
-    cv2.circle(frame, (w - 28, 26), 11, color, -1)
-    cv2.circle(frame, (w - 28, 26), 11, (255, 255, 255), 2)
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, WHITE, 2, cv2.LINE_AA)
 
-# ── Main ──────────────────────────────────────────────────────────────────────
+    # Gaze meter (bot right)
+    meter_r = 38
+    draw_gaze_meter(frame, gaze_h, gaze_v,
+                    cx=fw - meter_r - 10, cy=fh - meter_r - 10, radius=meter_r)
+    cv2.putText(frame, "gaze", (fw - meter_r*2 - 2, fh - meter_r*2 - 14),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.38, GREY, 1)
+
+    # Debug text (bot left)
+    lines = [
+        f"head  yaw {d_yaw:+.1f}°   pitch {d_pitch:+.1f}°",
+        f"iris  H {d_ih:+.3f}   V {d_iv:+.3f}",
+        f"gaze  H {gaze_h:+.1f}   V {gaze_v:+.1f}",
+        "R=recalibrate   Q=quit",
+    ]
+    for i, txt in enumerate(lines):
+        cv2.putText(frame, txt, (10, fh - 14 - i * 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, GREY, 1, cv2.LINE_AA)
+
+    # Status dot
+    cv2.circle(frame, (fw - 28, 26), 11, color, -1)
+    cv2.circle(frame, (fw - 28, 26), 11, WHITE, 2)
+
 def main():
     download_model()
 
-    base_opts = mp_python.BaseOptions(model_asset_path=str(MODEL_PATH))
     opts = mp_vision.FaceLandmarkerOptions(
-        base_options=base_opts,
-        output_face_blendshapes=False,
-        output_facial_transformation_matrixes=False,
+        base_options=mp_python.BaseOptions(model_asset_path=str(MODEL_PATH)),
         num_faces=1,
         min_face_detection_confidence=0.5,
         min_face_presence_confidence=0.5,
@@ -124,11 +191,14 @@ def main():
 
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
-        sys.exit("❌  Could not open webcam.")
+        sys.exit("Could not open webcam.")
 
-    print("Gaze Detector running — press Q to quit.")
+    print("Gaze Detector - look straight at camera to calibrate. R=recalibrate  Q=quit")
+    calib = Calibrator()
+    state = (True, "Calibrating…")
+    gaze_h = gaze_v = d_yaw = d_pitch = d_ih = d_iv = 0.0
 
-    with mp_vision.FaceLandmarker.create_from_options(opts) as detector:
+    with mp_vision.FaceLandmarker.create_from_options(opts) as det:
         while True:
             ok, frame = cap.read()
             if not ok:
@@ -136,36 +206,54 @@ def main():
             frame = cv2.flip(frame, 1)
             h, w  = frame.shape[:2]
 
-            rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            result = detector.detect(mp_img)
+            result = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB,
+                                         data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
 
             if result.face_landmarks:
                 lm = result.face_landmarks[0]
 
-                ih_l   = iris_h_offset(lm, LEFT_IRIS,  LEFT_EYE_INNER,  LEFT_EYE_OUTER,  w, h)
-                ih_r   = iris_h_offset(lm, RIGHT_IRIS, RIGHT_EYE_INNER, RIGHT_EYE_OUTER, w, h)
-                iris_h = (ih_l + ih_r) / 2.0
-
-                nose_y = lm[6].y
-                iris_y = np.mean([lm[i].y for i in LEFT_IRIS + RIGHT_IRIS])
-                iris_v = (iris_y - nose_y) * 6
+                rih, riv = iris_offset(lm, RIGHT_IRIS_CENTER,
+                                       RIGHT_EYE_INNER, RIGHT_EYE_OUTER,
+                                       RIGHT_EYE_TOP, RIGHT_EYE_BOTTOM, w, h)
+                lih, liv = iris_offset(lm, LEFT_IRIS_CENTER,
+                                       LEFT_EYE_INNER, LEFT_EYE_OUTER,
+                                       LEFT_EYE_TOP, LEFT_EYE_BOTTOM, w, h)
+                ih = (rih + lih) / 2
+                iv = (riv + liv) / 2
 
                 pitch, yaw = head_pose(lm, w, h)
-                on, reason = classify(pitch, yaw, iris_h, iris_v)
-                draw_overlay(frame, on, reason, pitch, yaw, iris_h, iris_v)
 
-                status = "✅ ON SCREEN" if on else "❌ DISTRACTED"
-                print(f"\r{status}  yaw={yaw:+.1f}°  pitch={pitch:+.1f}°  "
-                      f"iris_h={iris_h:+.2f}  iris_v={iris_v:+.2f}    ", end="")
+                if not calib.done:
+                    calib.feed(pitch, yaw, ih, iv)
+                else:
+                    gaze_h, gaze_v, d_yaw, d_pitch, d_ih, d_iv = \
+                        combined_gaze(pitch, yaw, ih, iv, calib.baseline)
+                    state = classify(gaze_h, gaze_v, d_yaw, d_pitch, d_ih, d_iv)
+                    status = "on" if state[0] else "off"
+                    print(f"\r{status}  gaze_h={gaze_h:+.1f}  gaze_v={gaze_v:+.1f}  "
+                          f"(head yaw={d_yaw:+.1f}° iris_h={d_ih:+.3f})")
+
+                # Iris dots
+                dot_col = GREEN if (calib.done and state[0]) else (RED if calib.done else WHITE)
+                for idx in [RIGHT_IRIS_CENTER, LEFT_IRIS_CENTER]:
+                    x, y = int(lm[idx].x * w), int(lm[idx].y * h)
+                    cv2.circle(frame, (x, y), 3, dot_col, -1)
+
+                draw_ui(frame, state, calib,
+                        gaze_h, gaze_v, d_yaw, d_pitch, d_ih, d_iv)
             else:
                 cv2.putText(frame, "No face detected", (20, 40),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 200), 2)
-                print("\rNo face detected                              ", end="")
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, RED, 2)
+                print("No face detected")
 
             cv2.imshow("Gaze Detector", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
                 break
+            if key == ord("r"):
+                calib.reset()
+                state = (True, "Calibrating…")
+                gaze_h = gaze_v = d_yaw = d_pitch = d_ih = d_iv = 0.0
 
     cap.release()
     cv2.destroyAllWindows()
